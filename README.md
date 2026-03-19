@@ -368,6 +368,118 @@ flox services stop
 flox activate --start-services
 ```
 
+## Kubernetes deployment
+
+Deploy SGLang to Kubernetes using the Flox "Imageless Kubernetes" (uncontained) pattern. The Flox containerd shim pulls the environment from FloxHub at pod startup, replacing the need for a container image.
+
+### Prerequisites
+
+- A Kubernetes cluster with the [Flox containerd shim](https://flox.dev/docs/tutorials/kubernetes/) installed on GPU nodes
+- NVIDIA GPU operator or device plugin configured
+- A StorageClass that supports `ReadWriteOnce` PVCs (only needed for non-bundled models)
+
+### Deploy
+
+```bash
+kubectl apply -f k8s/namespace.yaml
+kubectl apply -f k8s/pvc.yaml
+kubectl apply -f k8s/deployment.yaml
+kubectl apply -f k8s/service.yaml
+```
+
+### What the manifests do
+
+| File | Purpose |
+|------|---------|
+| `k8s/namespace.yaml` | Creates the `sglang` namespace |
+| `k8s/pvc.yaml` | 50 Gi `ReadWriteOnce` volume for model storage at `/models` |
+| `k8s/deployment.yaml` | Single-replica pod with Flox shim, GPU resources, health probes |
+| `k8s/service.yaml` | ClusterIP service on port 30000 |
+
+The deployment uses `runtimeClassName: flox` and `image: flox/empty:1.0.0` — the Flox shim intercepts pod creation, pulls `barstoolbluz/sglang-runtime` from FloxHub, activates the environment, then runs the entrypoint (`python3.12 -m sglang.launch_server`).
+
+### Storage
+
+The default model (Phi-4-mini-instruct-FP8, ~2 GB) is **bundled in the Nix closure** and requires no download or persistent storage. The PVC mounted at `/models` with `HF_HUB_CACHE=/models` is only needed when overriding `SGLANG_MODEL` to a non-bundled HuggingFace model.
+
+Set the `storageClassName` in `k8s/pvc.yaml` to match your cluster:
+
+```yaml
+storageClassName: gp3  # AWS EBS
+storageClassName: standard-rwo  # GKE
+storageClassName: managed-premium  # AKS
+```
+
+### Secrets
+
+SGLang has no built-in API key. The only secret needed is `HF_TOKEN` for downloading gated HuggingFace models (Llama, Gemma, etc.):
+
+```bash
+kubectl -n sglang create secret generic sglang-secrets \
+  --from-literal=hf-token='hf_...'
+```
+
+Then uncomment the `secretKeyRef` block in `k8s/deployment.yaml`.
+
+### Customizing the model
+
+Override the model via pod environment variables:
+
+```yaml
+env:
+  - name: SGLANG_MODEL
+    value: "mistralai/Mistral-7B-Instruct-v0.3"
+```
+
+For multi-GPU tensor parallelism, append `--tp-size` to the command in the deployment and request additional GPUs:
+
+```yaml
+resources:
+  limits:
+    nvidia.com/gpu: 4
+```
+
+### Startup timing
+
+The `startupProbe` allows 10 minutes (60 failures x 10s) for warm starts with the bundled model — this covers FlashInfer JIT compilation and CUDA warmup. For cold starts with non-bundled models (add download time), increase the threshold:
+
+```yaml
+startupProbe:
+  failureThreshold: 120  # 20 minutes for cold start
+```
+
+Liveness and readiness probes are gated behind the startup probe and will not kill slow-starting pods.
+
+### Verifying the deployment
+
+```bash
+# Watch pod startup
+kubectl -n sglang get pods -w
+
+# Check logs
+kubectl -n sglang logs -f deployment/sglang
+
+# Health check (from within the cluster)
+kubectl -n sglang run curl --rm -it --image=curlimages/curl -- \
+  curl http://sglang:30000/health
+
+# Port-forward for local access
+kubectl -n sglang port-forward svc/sglang 30000:30000
+curl http://localhost:30000/health
+```
+
+### Exposing externally
+
+The service defaults to `ClusterIP`. For external access, change the type or add an Ingress:
+
+```bash
+# Quick LoadBalancer
+kubectl -n sglang patch svc sglang -p '{"spec":{"type":"LoadBalancer"}}'
+
+# Or use port-forward for development
+kubectl -n sglang port-forward svc/sglang 30000:30000
+```
+
 ## How it works
 
 The on-activate hook performs the following steps in order:
@@ -502,6 +614,11 @@ sglang-runtime/
   .flox/
     env/
       manifest.toml    # Environment definition: packages, hook, service, vars
+  k8s/
+    namespace.yaml     # Kubernetes namespace
+    pvc.yaml           # PersistentVolumeClaim for model storage
+    deployment.yaml    # Pod spec with Flox shim, GPU resources, probes
+    service.yaml       # ClusterIP service on port 30000
   README.md            # This file
 ```
 
