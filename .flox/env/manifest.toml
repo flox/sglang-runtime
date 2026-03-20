@@ -1,25 +1,21 @@
-# SGLang runtime environment — all GPUs (SM75–SM120), AVX2
-# Packages installed from the flox/sglang-dev flake.
-# The hook resolves the Nix closure to build PYTHONPATH and set up CUDA JIT paths.
 schema-version = "1.10.0"
 
 [install]
-sglang.flake = "github:flox/sglang-dev#sglang-python312-cuda12_8-all-avx2"
+sglang.pkg-path = "flox/sglang-python312-cuda12_8-all-avx2"
 sglang.systems = ["x86_64-linux"]
+sglang.pkg-group = "sglang"
 sglang.outputs = "all"
 
-# phi-4-mini-fp8.flake = "github:flox/sglang-dev#phi-4-mini-instruct-fp8-sglang"
-# phi-4-mini-fp8.systems = ["x86_64-linux"]
+sglang-flox-runtime.pkg-path = "flox/sglang-flox-runtime"
+sglang-flox-runtime.systems = ["x86_64-linux"]
+
 phi-4-mini-instruct-fp8-sglang.pkg-path = "flox/phi-4-mini-instruct-fp8-sglang"
 phi-4-mini-instruct-fp8-sglang.systems = ["x86_64-linux"]
 
 ## Phi-3.5-mini-instruct AWQ 4-bit (~2.2 GB) — T4-compatible
-## To use:
-##   1. Uncomment the two pkg lines below
-##   2. Uncomment the phi-3.5 service command (and comment out the default one)
-##   3. Activate: SGLANG_MODEL=microsoft/Phi-3.5-mini-instruct-AWQ flox activate -s
-## Note: Phi-3.5 uses head_dim=96 which FlashInfer doesn't support,
-## so the service command must include --attention-backend triton --disable-cuda-graph.
+## To use: SGLANG_MODEL=microsoft/Phi-3.5-mini-instruct-AWQ \
+##         SGLANG_ATTENTION_BACKEND=triton SGLANG_DISABLE_CUDA_GRAPH=1 \
+##         SGLANG_DTYPE=float16 flox activate -s
 # phi-3-5-mini-instruct-awq.pkg-path = "flox/phi-3-5-mini-instruct-awq"
 # phi-3-5-mini-instruct-awq.systems = ["x86_64-linux"]
 
@@ -33,153 +29,50 @@ on-activate = '''
   # ── Model selection (allow override via env var) ──────────────────
   export SGLANG_MODEL="${SGLANG_MODEL:-microsoft/Phi-4-mini-instruct-FP8-TORCHAO}"
 
-  # Isolate from any outer Python environment
-  unset PYTHONPATH
-  unset PYTHONHOME
+  # Default sampling params
+  export SGLANG_PREFERRED_SAMPLING_PARAMS="${SGLANG_PREFERRED_SAMPLING_PARAMS:-{\"max_new_tokens\": 512, \"frequency_penalty\": 0.5, \"presence_penalty\": 0.3}}"
 
-  # Resolve the sglang store path for PYTHONPATH construction
+  # ── Python/CUDA env setup (for interactive python3.12 access) ─────
+  unset PYTHONPATH PYTHONHOME
   _sglang_store="$(dirname "$(dirname "$(readlink -f "$(which sglang)")")")"
-
-  # Add Python 3.12 to PATH for interactive use
   _sglang_python="$(nix-store -qR "$_sglang_store" | grep -F 'python3-3.12' | head -1)"
   export PATH="$_sglang_python/bin:$PATH"
-
-  # Build PYTHONPATH from the full Nix closure for interactive python3.12
   _pp=""
   for dep in $(nix-store -qR "$_sglang_store"); do
     sp="$dep/lib/python3.12/site-packages"
-    if [ -d "$sp" ]; then
-      _pp="${_pp:+$_pp:}$sp"
-    fi
+    [ -d "$sp" ] && _pp="${_pp:+$_pp:}$sp"
   done
   export PYTHONPATH="$_pp"
-
-  # deep_gemm JIT needs CUDA_HOME to find nvcc
   export CUDA_HOME="$(nix-store -qR "$_sglang_store" | grep -F 'cuda_nvcc' | head -1)"
-
-  # JIT compilation needs CUDA headers (cuda_runtime.h, nv/target, etc.) and
-  # libraries (libcudart.so, etc.) from separate Nix store paths.
-  # Build CPATH and LIBRARY_PATH from all cuda12.8-* directories.
-  _cpath=""
-  _lpath=""
+  _cpath="" _lpath=""
   for dep in $(nix-store -qR "$_sglang_store"); do
-    case "$dep" in
-      *cuda12.8-*)
-        if [ -d "$dep/include" ]; then
-          _cpath="${_cpath:+$_cpath:}$dep/include"
-        fi
-        for _libdir in "$dep/lib" "$dep/lib64"; do
-          if [ -d "$_libdir" ]; then
-            _lpath="${_lpath:+$_lpath:}$_libdir"
-          fi
-        done
-        ;;
+    case "$dep" in *cuda12.8-*)
+      [ -d "$dep/include" ] && _cpath="${_cpath:+$_cpath:}$dep/include"
+      for _ld in "$dep/lib" "$dep/lib64"; do
+        [ -d "$_ld" ] && _lpath="${_lpath:+$_lpath:}$_ld"
+      done ;;
     esac
   done
   export CPATH="${_cpath}${CPATH:+:$CPATH}"
   export LIBRARY_PATH="${_lpath}${LIBRARY_PATH:+:$LIBRARY_PATH}"
-
-  unset _sglang_store _sglang_python _pp _cpath _lpath _libdir
-
-  # ── Bundled HuggingFace model resolution ──────────────────────────
-  # If SGLANG_MODEL looks like a HF model ID (contains "/" and is not
-  # already a local path), check whether a matching model package is
-  # bundled in the Flox environment closure.  If found, rewrite
-  # SGLANG_MODEL to the snapshot path so SGLang uses the local copy
-  # instead of downloading from HuggingFace Hub.
-  #
-  # Two layouts are supported:
-  #   1. HF cache:  share/models/hub/models--<org>--<name>/snapshots/<hash>/
-  #   2. Flat:      share/models/<name>/   (model name = part after "/" in ID)
-  _sglang_model="${SGLANG_MODEL:-microsoft/Phi-4-mini-instruct-FP8-TORCHAO}"
-  _resolved_dir=""
-  case "$_sglang_model" in
-    */*)
-      if [ ! -d "$_sglang_model" ]; then
-        # Try layout 1: HF cache (hub/models--<slug>/snapshots/<hash>/)
-        _hf_slug="${_sglang_model//\//-\-}"
-        _hub_dir="$FLOX_ENV/share/models/hub/models--${_hf_slug}"
-        if [ -d "$_hub_dir/snapshots" ]; then
-          if [ -f "$_hub_dir/refs/main" ]; then
-            _snap_hash="$(cat "$_hub_dir/refs/main")"
-            if [ -d "$_hub_dir/snapshots/$_snap_hash" ]; then
-              _resolved_dir="$_hub_dir/snapshots/$_snap_hash"
-            fi
-          fi
-          if [ -z "$_resolved_dir" ]; then
-            for _d in "$_hub_dir/snapshots"/*/; do
-              if [ -d "$_d" ]; then
-                _resolved_dir="${_d%/}"
-                break
-              fi
-            done
-          fi
-        fi
-        # Try layout 2: flat (share/models/<model-name>/)
-        if [ -z "$_resolved_dir" ]; then
-          _model_name="${_sglang_model#*/}"
-          _flat_dir="$FLOX_ENV/share/models/$_model_name"
-          if [ -d "$_flat_dir" ]; then
-            _resolved_dir="$_flat_dir"
-          fi
-        fi
-        # Apply resolution if a valid model dir was found
-        if [ -n "$_resolved_dir" ] && [ -f "$_resolved_dir/config.json" ]; then
-          export SGLANG_BUNDLED_FROM="$_sglang_model"
-          # ── Tokenizer compat shim ──
-          # Models built with transformers >=4.58 may have tokenizer_class=TokenizersBackend
-          # which SGLang's bundled transformers 4.57.6 doesn't recognize.
-          # Create a shadow dir with symlinks + patched tokenizer_config.json.
-          # Remove once SGLang ships transformers >=4.58.
-          _tc_file="$_resolved_dir/tokenizer_config.json"
-          if [ -f "$_tc_file" ] && grep -q '"TokenizersBackend"' "$_tc_file"; then
-            _shadow="${FLOX_ENV_CACHE:-$HOME/.cache/flox}/sglang-compat/$(basename "$_resolved_dir")"
-            if [ ! -f "$_shadow/tokenizer_config.json" ] || ! grep -q '"PreTrainedTokenizerFast"' "$_shadow/tokenizer_config.json"; then
-              rm -rf "$_shadow"
-              mkdir -p "$_shadow"
-              ln -sf "$_resolved_dir"/* "$_shadow/"
-              rm -f "$_shadow/tokenizer_config.json"
-              sed 's/"TokenizersBackend"/"PreTrainedTokenizerFast"/g' "$_tc_file" > "$_shadow/tokenizer_config.json"
-            fi
-            _resolved_dir="$_shadow"
-            echo "  tokenizer compat: TokenizersBackend -> PreTrainedTokenizerFast (shadow)" >&2
-            unset _shadow
-          fi
-          unset _tc_file
-          export SGLANG_MODEL="$_resolved_dir"
-          export HF_HUB_OFFLINE=1
-          echo "  bundled model: $_sglang_model -> $SGLANG_MODEL" >&2
-        fi
-        unset _hf_slug _hub_dir _snap_hash _d _model_name _flat_dir
-      fi
-      ;;
-  esac
-  unset _sglang_model _resolved_dir
+  unset _sglang_store _sglang_python _pp _cpath _lpath _ld
 
   # FlashInfer JIT needs a writable cache dir (nix store is read-only)
   export FLASHINFER_JIT_DIR="${FLOX_ENV_CACHE:-$HOME/.cache/flox}/flashinfer-jit"
   mkdir -p "$FLASHINFER_JIT_DIR"
-'''
 
-[services.sglang]
-# Use launch_server directly — `sglang serve` eagerly imports multimodal_gen
-# which pulls in diffusion deps (remote_pdb, diffusers, etc.) not needed for LLM serving.
-command = "exec python3.12 -m sglang.launch_server --model-path \"${SGLANG_MODEL:-microsoft/Phi-4-mini-instruct-FP8-TORCHAO}\" --served-model-name \"${SGLANG_SERVED_NAME:-${SGLANG_BUNDLED_FROM:-default}}\" --preferred-sampling-params '{\"max_new_tokens\": 512, \"frequency_penalty\": 0.5, \"presence_penalty\": 0.3}' --host $SGLANG_HOST --port $SGLANG_PORT"
-## Phi-3.5 variant (head_dim=96 requires triton attention, no CUDA graphs):
-# command = "exec python3.12 -m sglang.launch_server --model-path \"${SGLANG_MODEL:-microsoft/Phi-4-mini-instruct-FP8-TORCHAO}\" --served-model-name \"${SGLANG_SERVED_NAME:-${SGLANG_BUNDLED_FROM:-default}}\" --preferred-sampling-params '{\"max_new_tokens\": 512, \"frequency_penalty\": 0.5, \"presence_penalty\": 0.3}' --attention-backend triton --disable-cuda-graph --host $SGLANG_HOST --port $SGLANG_PORT"
-is-daemon = false
-
-[profile]
-common = '''
+  # ── Info banner ───────────────────────────────────────────────────
   echo "SGLang 0.5.9 runtime (all GPUs SM75-SM120, AVX2, CUDA 12.8)"
-  if [ -n "${SGLANG_BUNDLED_FROM:-}" ]; then
-    echo "  model: $SGLANG_BUNDLED_FROM (bundled)"
-  else
-    echo "  model: ${SGLANG_MODEL:-microsoft/Phi-4-mini-instruct-FP8-TORCHAO} (will download from HF)"
-  fi
+  echo "  model: $SGLANG_MODEL"
   echo "  sglang serve: flox activate -s  (set SGLANG_MODEL to choose model)"
   echo "  interactive:  python3.12"
 '''
+
+[services.sglang]
+command = "sglang-resolve-model && sglang-serve"
+is-daemon = false
+
+[profile]
 
 [options]
 systems = ["x86_64-linux"]
