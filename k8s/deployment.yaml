@@ -18,7 +18,7 @@ spec:
       labels:
         app.kubernetes.io/name: sglang
       annotations:
-        flox.dev/environment: "barstoolbluz/sglang-runtime"
+        flox.dev/environment: "flox/sglang-runtime"
     spec:
       runtimeClassName: flox
 
@@ -40,7 +40,7 @@ spec:
             - "-c"
             - |
               exec python3.12 -m sglang.launch_server \
-                --model-path "${SGLANG_MODEL:-meta-llama/Llama-3.1-8B-Instruct}" \
+                --model-path "${SGLANG_MODEL:-microsoft/Phi-4-mini-instruct-FP8-TORCHAO}" \
                 --served-model-name "${SGLANG_SERVED_NAME:-${SGLANG_BUNDLED_FROM:-default}}" \
                 --preferred-sampling-params '{"max_new_tokens": 512, "frequency_penalty": 0.5, "presence_penalty": 0.3}' \
                 --host "$SGLANG_HOST" \
@@ -48,8 +48,8 @@ spec:
 
           env:
             # Point HuggingFace Hub cache to the PVC mount path.
-            # Optional for the bundled default model (Phi-4-mini-instruct-FP8,
-            # included in the Nix closure). Required when overriding SGLANG_MODEL
+            # Optional for the bundled default model (Phi-4-mini-instruct-FP8-TORCHAO,
+            # installed from the Flox catalog). Required when overriding SGLANG_MODEL
             # to a non-bundled HuggingFace model that needs downloading.
             - name: HF_HUB_CACHE
               value: "/models"
@@ -67,7 +67,7 @@ spec:
             # Uncomment any of these to override manifest defaults:
             #
             # - name: SGLANG_MODEL
-            #   value: "meta-llama/Llama-3.1-8B-Instruct"
+            #   value: "microsoft/Phi-4-mini-instruct-FP8-TORCHAO"
             # - name: SGLANG_PORT
             #   value: "30000"
             #

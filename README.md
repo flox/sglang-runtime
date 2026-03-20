@@ -14,7 +14,7 @@ Production SGLang inference server as a Flox environment.
 ## Quick start
 
 ```bash
-# Start the server with the default model (Llama-3.1-8B-Instruct)
+# Start the server with the default bundled model (Phi-4-mini-instruct-FP8-TORCHAO)
 flox activate --start-services
 
 # Or override the model at activation time
@@ -34,7 +34,7 @@ curl http://127.0.0.1:30000/v1/models
 curl http://127.0.0.1:30000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "meta-llama/Llama-3.1-8B-Instruct",
+    "model": "microsoft/Phi-4-mini-instruct-FP8-TORCHAO",
     "messages": [{"role": "user", "content": "Hello!"}],
     "max_tokens": 256
   }'
@@ -103,7 +103,7 @@ SGLang exposes an OpenAI-compatible API plus its own native endpoints.
 curl http://127.0.0.1:30000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "meta-llama/Llama-3.1-8B-Instruct",
+    "model": "microsoft/Phi-4-mini-instruct-FP8-TORCHAO",
     "messages": [
       {"role": "system", "content": "You are a helpful assistant."},
       {"role": "user", "content": "Explain tensor parallelism in two sentences."}
@@ -119,7 +119,7 @@ curl http://127.0.0.1:30000/v1/chat/completions \
 curl --no-buffer http://127.0.0.1:30000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "meta-llama/Llama-3.1-8B-Instruct",
+    "model": "microsoft/Phi-4-mini-instruct-FP8-TORCHAO",
     "messages": [{"role": "user", "content": "Write a haiku about GPUs."}],
     "max_tokens": 128,
     "stream": true
@@ -132,7 +132,7 @@ curl --no-buffer http://127.0.0.1:30000/v1/chat/completions \
 curl http://127.0.0.1:30000/v1/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "meta-llama/Llama-3.1-8B-Instruct",
+    "model": "microsoft/Phi-4-mini-instruct-FP8-TORCHAO",
     "prompt": "The capital of France is",
     "max_tokens": 32
   }'
@@ -156,14 +156,13 @@ curl http://127.0.0.1:30000/generate \
 
 ### Runtime environment variables
 
-`SGLANG_HOST` and `SGLANG_PORT` are set in `[vars]`. `SGLANG_MODEL` is not
-in `[vars]` — it is resolved at service start time via the shell expansion
-`${SGLANG_MODEL:-meta-llama/Llama-3.1-8B-Instruct}` in the service command.
-All three can be overridden at activation time.
+`SGLANG_HOST` and `SGLANG_PORT` are set in `[vars]`. `SGLANG_MODEL` is set
+in the on-activate hook (defaulting to `microsoft/Phi-4-mini-instruct-FP8-TORCHAO`)
+and can be overridden at activation time.
 
 | Variable | Default | Set in | Description |
 |----------|---------|--------|-------------|
-| `SGLANG_MODEL` | `meta-llama/Llama-3.1-8B-Instruct` | service command | HuggingFace model ID or local path |
+| `SGLANG_MODEL` | `microsoft/Phi-4-mini-instruct-FP8-TORCHAO` | hook | HuggingFace model ID or local path |
 | `SGLANG_HOST` | `0.0.0.0` | `[vars]` | Bind address for the server |
 | `SGLANG_PORT` | `30000` | `[vars]` | Listen port for the server |
 
@@ -305,17 +304,18 @@ Or declaratively:
 
 ```toml
 [install]
-sglang.pkg-path = "flox/sglang-python312-cuda12_8-all-avx2"
+sglang.flake = "github:flox/sglang-dev#sglang-python312-cuda12_8-all-avx2"
 sglang.systems = ["x86_64-linux"]
+sglang.outputs = "all"
 
-qwen-1-5b.pkg-path = "flox/qwen2-5-1-5b-instruct"
-qwen-1-5b.systems = ["x86_64-linux"]
+phi-4-mini-instruct-fp8-sglang.pkg-path = "flox/phi-4-mini-instruct-fp8-sglang"
+phi-4-mini-instruct-fp8-sglang.systems = ["x86_64-linux"]
 ```
 
 Then activate with the matching HF model ID:
 
 ```bash
-SGLANG_MODEL=Qwen/Qwen2.5-1.5B-Instruct flox activate -s
+SGLANG_MODEL=microsoft/Phi-4-mini-instruct-FP8-TORCHAO flox activate -s
 ```
 
 No other configuration is needed — the hook auto-detects the bundled model.
@@ -396,11 +396,11 @@ kubectl apply -f k8s/service.yaml
 | `k8s/deployment.yaml` | Single-replica pod with Flox shim, GPU resources, health probes |
 | `k8s/service.yaml` | ClusterIP service on port 30000 |
 
-The deployment uses `runtimeClassName: flox` and `image: flox/empty:1.0.0` — the Flox shim intercepts pod creation, pulls `barstoolbluz/sglang-runtime` from FloxHub, activates the environment, then runs the entrypoint (`python3.12 -m sglang.launch_server`).
+The deployment uses `runtimeClassName: flox` and `image: flox/empty:1.0.0` — the Flox shim intercepts pod creation, pulls `flox/sglang-runtime` from FloxHub, activates the environment, then runs the entrypoint (`python3.12 -m sglang.launch_server`).
 
 ### Storage
 
-The default model (Phi-4-mini-instruct-FP8, ~2 GB) is **bundled in the Nix closure** and requires no download or persistent storage. The PVC mounted at `/models` with `HF_HUB_CACHE=/models` is only needed when overriding `SGLANG_MODEL` to a non-bundled HuggingFace model.
+The default model (Phi-4-mini-instruct-FP8-TORCHAO, ~2 GB) is **installed from the Flox catalog** (`flox/phi-4-mini-instruct-fp8-sglang`) and bundled in the Nix closure — no download or persistent storage is required. The PVC mounted at `/models` with `HF_HUB_CACHE=/models` is only needed when overriding `SGLANG_MODEL` to a non-bundled HuggingFace model.
 
 Set the `storageClassName` in `k8s/pvc.yaml` to match your cluster:
 
