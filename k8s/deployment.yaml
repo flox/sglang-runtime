@@ -38,13 +38,7 @@ spec:
           command:
             - "sh"
             - "-c"
-            - |
-              exec python3.12 -m sglang.launch_server \
-                --model-path "${SGLANG_MODEL:-microsoft/Phi-4-mini-instruct-FP8-TORCHAO}" \
-                --served-model-name "${SGLANG_SERVED_NAME:-${SGLANG_BUNDLED_FROM:-default}}" \
-                --preferred-sampling-params '{"max_new_tokens": 512, "frequency_penalty": 0.5, "presence_penalty": 0.3}' \
-                --host "$SGLANG_HOST" \
-                --port "$SGLANG_PORT"
+            - "sglang-resolve-model && exec sglang-serve"
 
           env:
             # Point HuggingFace Hub cache to the PVC mount path.
@@ -70,9 +64,15 @@ spec:
             #   value: "microsoft/Phi-4-mini-instruct-FP8-TORCHAO"
             # - name: SGLANG_PORT
             #   value: "30000"
+            # - name: SGLANG_TP_SIZE
+            #   value: "4"
+            # - name: SGLANG_ATTENTION_BACKEND
+            #   value: "triton"
+            # - name: SGLANG_DTYPE
+            #   value: "float16"
             #
-            # For multi-GPU tensor parallelism, append --tp-size to the command
-            # above and request additional GPUs in resources.limits below.
+            # For multi-GPU tensor parallelism, set SGLANG_TP_SIZE and
+            # request additional GPUs in resources.limits below.
 
           ports:
             - name: http

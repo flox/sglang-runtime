@@ -19,6 +19,15 @@ flox activate --start-services
 
 # Or override the model at activation time
 SGLANG_MODEL=deepseek-ai/DeepSeek-R1-Distill-Qwen-7B flox activate -s
+
+# Phi-3.5 on T4 (needs triton attention)
+SGLANG_MODEL=microsoft/Phi-3.5-mini-instruct-AWQ \
+SGLANG_ATTENTION_BACKEND=triton SGLANG_DISABLE_CUDA_GRAPH=1 \
+SGLANG_DTYPE=float16 flox activate -s
+
+# 70B model across 4 GPUs
+SGLANG_MODEL=meta-llama/Llama-3.1-70B-Instruct \
+SGLANG_TP_SIZE=4 flox activate -s
 ```
 
 ### Verify it's running
@@ -44,40 +53,60 @@ curl http://127.0.0.1:30000/v1/chat/completions \
 
 ```
 manifest.toml
-  ├─ [install]   sglang + optional model bundle from Flox catalog
-  ├─ [vars]      SGLANG_HOST, SGLANG_PORT
-  ├─ [hook]      on-activate: resolve closure → PYTHONPATH + CUDA JIT env + model resolution
-  ├─ [services]  sglang: python3.12 -m sglang.launch_server …
-  └─ [profile]   banner with version info
+  ├─ [install]   sglang + sglang-flox-runtime + model bundle
+  ├─ [vars]      SGLANG_HOST, SGLANG_PORT, SGLANG_SERVED_NAME
+  ├─ [hook]      on-activate: model default, sampling params, Python/CUDA env
+  └─ [services]  sglang: sglang-resolve-model && sglang-serve
 ```
 
-The environment has no external scripts. Everything is driven by the manifest:
+The environment uses two packages working together — `sglang` (the Python/CUDA inference engine) and `sglang-flox-runtime` (runtime scripts for model resolution and server launch):
+
+```
+┌──────────────────────────────────────────────────────┐
+│  Consuming Environment (manifest.toml)               │
+│                                                      │
+│  [install]                                           │
+│    flox/sglang-python312-cuda12_8-*  # inference     │
+│    flox/sglang-flox-runtime          # scripts       │
+│    flox/phi-4-mini-instruct-fp8-*    # model bundle  │
+│                                                      │
+│  [hook] on-activate                                  │
+│    Set SGLANG_MODEL default + sampling params         │
+│    Resolve Python/PYTHONPATH from closure             │
+│    Export CUDA_HOME, CPATH, LIBRARY_PATH              │
+│    Create FLASHINFER_JIT_DIR                          │
+│                                                      │
+│  [services]                                          │
+│    sglang → sglang-resolve-model && sglang-serve     │
+│                                                      │
+│  ┌─────────────────────────────────────────────────┐ │
+│  │  sglang-resolve-model                           │ │
+│  │    HF cache lookup in $FLOX_ENV/share/models/   │ │
+│  │    Tokenizer compat shim (transformers <4.58)   │ │
+│  │    Output: per-model .env file                  │ │
+│  ├─────────────────────────────────────────────────┤ │
+│  │  sglang-serve                                   │ │
+│  │    Loads .env → builds argv → exec launch_server│ │
+│  └─────────────────────────────────────────────────┘ │
+└──────────────────────────────────────────────────────┘
+```
 
 1. **Install** — the `[install]` section pulls the SGLang package from the
-   Flox catalog (`flox/sglang-python312-cuda12_8-all-avx2`), which places
-   the `sglang` binary on `PATH`.
+   Flox catalog (`flox/sglang-python312-cuda12_8-all-avx2`), the runtime
+   scripts (`flox/sglang-flox-runtime`), and optionally a bundled model
+   package.
 
-2. **Hook (on-activate)** — runs at activation time and sets up the Python
-   and CUDA environment in four phases:
-   - **Phase 1 — Isolation**: unsets `PYTHONPATH` and `PYTHONHOME` so no
-     outer Python environment leaks in.
-   - **Phase 2 — Python/PYTHONPATH**: resolves the sglang store path via
-     `which sglang`, locates Python 3.12 in the Nix closure, adds it to
-     `PATH`, then walks the full transitive closure to build `PYTHONPATH`
-     from all `site-packages` directories.
-   - **Phase 3 — CUDA JIT**: exports `CUDA_HOME` (for deep_gemm JIT),
-     `CPATH` (CUDA headers), and `LIBRARY_PATH` (CUDA libraries) from
-     `cuda12.8-*` store paths. Creates a writable `FLASHINFER_JIT_DIR`
-     since the Nix store is read-only.
-   - **Phase 4 — Model resolution**: if `SGLANG_MODEL` is a HuggingFace
-     model ID (contains `/` and is not already a local path), checks for a
-     bundled model in two layouts: HF cache (`share/models/hub/`) then flat
-     (`share/models/<name>/`). If found, rewrites `SGLANG_MODEL` to the
-     local path and sets `HF_HUB_OFFLINE=1`.
+2. **Hook (on-activate)** — runs at activation time and sets up:
+   - `SGLANG_MODEL` default and sampling params (user-overridable)
+   - Python isolation (`unset PYTHONPATH PYTHONHOME`) and `PYTHONPATH`
+     from the full Nix closure
+   - CUDA JIT environment (`CUDA_HOME`, `CPATH`, `LIBRARY_PATH`)
+   - Writable `FLASHINFER_JIT_DIR` (Nix store is read-only)
 
 3. **Service** — `[services.sglang]` runs
-   `python3.12 -m sglang.launch_server` with model, host, and port from
-   `[vars]`.
+   `sglang-resolve-model && sglang-serve`. The first script resolves
+   bundled models; the second builds the full `launch_server` argv from
+   environment variables and `exec`s it.
 
 > **Why `launch_server` instead of `sglang serve`?** The `sglang serve`
 > entry point eagerly imports multimodal/diffusion modules (`remote_pdb`,
@@ -156,15 +185,22 @@ curl http://127.0.0.1:30000/generate \
 
 ### Runtime environment variables
 
-`SGLANG_HOST` and `SGLANG_PORT` are set in `[vars]`. `SGLANG_MODEL` is set
-in the on-activate hook (defaulting to `microsoft/Phi-4-mini-instruct-FP8-TORCHAO`)
-and can be overridden at activation time.
+All server behavior is controlled through environment variables. Set them
+at activation time — no manifest edits needed for common configuration.
 
-| Variable | Default | Set in | Description |
-|----------|---------|--------|-------------|
-| `SGLANG_MODEL` | `microsoft/Phi-4-mini-instruct-FP8-TORCHAO` | hook | HuggingFace model ID or local path |
-| `SGLANG_HOST` | `0.0.0.0` | `[vars]` | Bind address for the server |
-| `SGLANG_PORT` | `30000` | `[vars]` | Listen port for the server |
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `SGLANG_MODEL` | `microsoft/Phi-4-mini-instruct-FP8-TORCHAO` | HF model ID or local path |
+| `SGLANG_HOST` | `0.0.0.0` | Bind address |
+| `SGLANG_PORT` | `30000` | Listen port |
+| `SGLANG_SERVED_NAME` | `$SGLANG_BUNDLED_FROM` or `default` | Served model name |
+| `SGLANG_ATTENTION_BACKEND` | *(unset)* | Attention backend (e.g., `triton` for Phi-3.5) |
+| `SGLANG_DISABLE_CUDA_GRAPH` | *(unset)* | Set `1` to disable CUDA graph capture |
+| `SGLANG_DTYPE` | *(unset)* | Model dtype (e.g., `float16` for AWQ) |
+| `SGLANG_TP_SIZE` | *(unset)* | Tensor parallel GPUs |
+| `SGLANG_PREFERRED_SAMPLING_PARAMS` | *(JSON)* | Default sampling params |
+| `SGLANG_EXTRA_ARGS` | *(unset)* | Additional sglang args (word-split) |
+| `SGLANG_PREFLIGHT` | *(unset)* | Set `1` to check port before launch |
 
 Override any variable at activation time:
 
@@ -176,28 +212,41 @@ SGLANG_PORT=8080 \
 
 ### Engine tuning
 
-SGLang accepts additional launch arguments in the service command. To
-customize engine behavior, edit the `command` in `[services.sglang]` to
-append flags.
+Engine behavior is configured via environment variables — the `sglang-serve`
+script translates them to `launch_server` flags.
+
+Example — serve a 70B model across 4 GPUs:
+
+```bash
+SGLANG_MODEL=meta-llama/Llama-3.1-70B-Instruct \
+SGLANG_TP_SIZE=4 flox activate -s
+```
+
+Example — Phi-3.5-AWQ on T4 (needs triton attention, float16):
+
+```bash
+SGLANG_MODEL=microsoft/Phi-3.5-mini-instruct-AWQ \
+SGLANG_ATTENTION_BACKEND=triton SGLANG_DISABLE_CUDA_GRAPH=1 \
+SGLANG_DTYPE=float16 flox activate -s
+```
+
+For flags not covered by dedicated env vars, use `SGLANG_EXTRA_ARGS`:
+
+```bash
+SGLANG_EXTRA_ARGS="--mem-fraction-static 0.80 --context-length 4096" \
+  flox activate -s
+```
+
+Common SGLang flags for reference:
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--tp-size` | `1` | Tensor parallelism degree (number of GPUs) |
 | `--mem-fraction-static` | `0.88` | Fraction of GPU memory reserved for KV cache |
-| `--dtype` | `auto` | Model dtype (`auto`, `float16`, `bfloat16`) |
 | `--context-length` | model default | Override maximum context length |
 | `--chunked-prefill-size` | `8192` | Chunk size for prefill phase |
 | `--max-running-requests` | auto | Cap on concurrent requests |
-| `--disable-cuda-graph` | off | Disable CUDA graph capture (saves memory, slower) |
 | `--quantization` | none | Quantization method (`awq`, `gptq`, `fp8`, etc.) |
 | `--schedule-policy` | `lpm` | Scheduling policy (`lpm`, `random`, `fcfs`, `dfs-weight`) |
-
-Example — serve a 70B model across 4 GPUs with reduced memory:
-
-```bash
-# Edit [services.sglang] command to include:
-command = "exec python3.12 -m sglang.launch_server --model-path \"${SGLANG_MODEL:-meta-llama/Llama-3.1-70B-Instruct}\" --host $SGLANG_HOST --port $SGLANG_PORT --tp-size 4 --mem-fraction-static 0.80"
-```
 
 ### Hook-managed variables
 
@@ -211,23 +260,19 @@ configured manually but are documented for reference.
 | `CPATH` | `cuda12.8-*` store paths | CUDA headers for JIT compilation |
 | `LIBRARY_PATH` | `cuda12.8-*` store paths | CUDA libraries for JIT linking |
 | `FLASHINFER_JIT_DIR` | `$FLOX_ENV_CACHE/flashinfer-jit` | Writable cache for FlashInfer JIT kernels |
-| `SGLANG_MODEL` | Bundled model snapshot path | Rewritten from HF model ID if bundled model found |
-| `SGLANG_BUNDLED_FROM` | Original HF model ID | Set when bundled model detected (used by profile banner) |
-| `HF_HUB_OFFLINE` | `1` (when bundled) | Prevents HF Hub network access when serving bundled model |
 
 ## Multi-GPU
 
 SGLang supports tensor parallelism for serving large models across multiple
-GPUs. Set `--tp-size` in the service command to the number of GPUs:
+GPUs. Set `SGLANG_TP_SIZE` to the number of GPUs:
 
 ```bash
-# In [services.sglang], append --tp-size:
-command = "exec python3.12 -m sglang.launch_server --model-path \"${SGLANG_MODEL:-meta-llama/Llama-3.1-70B-Instruct}\" --host $SGLANG_HOST --port $SGLANG_PORT --tp-size 4"
+SGLANG_TP_SIZE=4 flox activate -s
 ```
 
 Common configurations:
 
-| Model size | `--tp-size` | GPUs |
+| Model size | `SGLANG_TP_SIZE` | GPUs |
 |-----------|-------------|------|
 | 7–8B | `1` | 1x (any 16 GB+ GPU) |
 | 13–14B | `1` or `2` | 1x 24 GB or 2x 16 GB |
@@ -254,15 +299,14 @@ SGLANG_MODEL=/data/models/my-fine-tune flox activate -s
 
 Model packages from the Flox catalog (or a custom catalog) can be installed
 alongside SGLang so that model weights are included in the Nix closure. When
-a bundled model is detected, the hook rewrites `SGLANG_MODEL` to the local
-snapshot path and sets `HF_HUB_OFFLINE=1` — no network access is needed at
-startup.
+a bundled model is detected, `sglang-resolve-model` rewrites `SGLANG_MODEL`
+to the local snapshot path and sets `HF_HUB_OFFLINE=1` — no network access
+is needed at startup.
 
 ### How it works
 
-The hook supports two model package layouts:
-
-**Layout 1 — HF cache** (used by `build-hf-models`):
+The `sglang-resolve-model` script supports the HF cache model package layout
+(used by `build-hf-models`):
 
 ```
 $FLOX_ENV/share/models/hub/
@@ -274,39 +318,24 @@ $FLOX_ENV/share/models/hub/
       ...
 ```
 
-**Layout 2 — Flat** (model name directory):
-
-```
-$FLOX_ENV/share/models/
-  Qwen2.5-1.5B-Instruct/
-    config.json
-    model.safetensors
-    tokenizer.json
-    ...
-```
-
-The on-activate hook converts `SGLANG_MODEL` (e.g.
+The script converts `SGLANG_MODEL` (e.g.
 `meta-llama/Llama-3.1-8B-Instruct`) to the HF cache slug and checks for
-a matching snapshot directory. If not found, it falls back to checking
-`$FLOX_ENV/share/models/<model-name>/` (the part after `/` in the model
-ID). Both layouts are validated by checking for `config.json`.
+a matching snapshot directory. The snapshot is validated by checking for
+`config.json`.
 
 ### Installing a model bundle
 
-Add the model package to `[install]` in `manifest.toml`, or install
-imperatively with `flox install`:
-
-```bash
-flox install flox/qwen2-5-1-5b-instruct
-```
-
-Or declaratively:
+Add the model package to `[install]` in `manifest.toml`:
 
 ```toml
 [install]
-sglang.flake = "github:flox/sglang-dev#sglang-python312-cuda12_8-all-avx2"
+sglang.pkg-path = "flox/sglang-python312-cuda12_8-all-avx2"
 sglang.systems = ["x86_64-linux"]
+sglang.pkg-group = "sglang"
 sglang.outputs = "all"
+
+sglang-flox-runtime.pkg-path = "flox/sglang-flox-runtime"
+sglang-flox-runtime.systems = ["x86_64-linux"]
 
 phi-4-mini-instruct-fp8-sglang.pkg-path = "flox/phi-4-mini-instruct-fp8-sglang"
 phi-4-mini-instruct-fp8-sglang.systems = ["x86_64-linux"]
@@ -318,21 +347,21 @@ Then activate with the matching HF model ID:
 SGLANG_MODEL=microsoft/Phi-4-mini-instruct-FP8-TORCHAO flox activate -s
 ```
 
-No other configuration is needed — the hook auto-detects the bundled model.
+No other configuration is needed — the script auto-detects the bundled model.
 The profile banner will show `(bundled)` instead of `(will download from HF)`.
 
 ### Tokenizer compatibility shim
 
-Models quantized with transformers ≥4.58 write `"tokenizer_class": "TokenizersBackend"` into
+Models quantized with transformers >=4.58 write `"tokenizer_class": "TokenizersBackend"` into
 `tokenizer_config.json`. SGLang 0.5.9's bundled transformers 4.57.6 does not recognize this
-class. The on-activate hook detects this and creates a shadow directory under
+class. The `sglang-resolve-model` script detects this and creates a shadow directory under
 `$FLOX_ENV_CACHE/sglang-compat/` containing symlinks to all model files plus a patched
 `tokenizer_config.json` with `"PreTrainedTokenizerFast"` as the tokenizer class.
 
 This runs automatically — no configuration needed. The shadow directory is cached and
 only rebuilt when the model changes.
 
-**Removal**: This shim should be removed once SGLang ships transformers ≥4.58. Track
+**Removal**: This shim should be removed once SGLang ships transformers >=4.58. Track
 the SGLang version in `[install]` and the transformers version in the sglang Nix package.
 
 ### Gated models
@@ -396,7 +425,7 @@ kubectl apply -f k8s/service.yaml
 | `k8s/deployment.yaml` | Single-replica pod with Flox shim, GPU resources, health probes |
 | `k8s/service.yaml` | ClusterIP service on port 30000 |
 
-The deployment uses `runtimeClassName: flox` and `image: flox/empty:1.0.0` — the Flox shim intercepts pod creation, pulls `flox/sglang-runtime` from FloxHub, activates the environment, then runs the entrypoint (`python3.12 -m sglang.launch_server`).
+The deployment uses `runtimeClassName: flox` and `image: flox/empty:1.0.0` — the Flox shim intercepts pod creation, pulls `flox/sglang-runtime` from FloxHub, activates the environment, then runs the entrypoint (`sglang-resolve-model && sglang-serve`).
 
 ### Storage
 
@@ -431,9 +460,12 @@ env:
     value: "mistralai/Mistral-7B-Instruct-v0.3"
 ```
 
-For multi-GPU tensor parallelism, append `--tp-size` to the command in the deployment and request additional GPUs:
+For multi-GPU tensor parallelism, set `SGLANG_TP_SIZE` and request additional GPUs:
 
 ```yaml
+env:
+  - name: SGLANG_TP_SIZE
+    value: "4"
 resources:
   limits:
     nvidia.com/gpu: 4
@@ -482,41 +514,61 @@ kubectl -n sglang port-forward svc/sglang 30000:30000
 
 ## How it works
 
-The on-activate hook performs the following steps in order:
+The environment splits work between the on-activate hook and two runtime
+scripts:
 
-1. **Isolate from outer Python** — unsets `PYTHONPATH` and `PYTHONHOME` to
+### Hook (on-activate)
+
+The hook runs at activation time and sets up the Python/CUDA environment:
+
+1. **Set model default** — exports `SGLANG_MODEL` (defaulting to
+   `microsoft/Phi-4-mini-instruct-FP8-TORCHAO`) and
+   `SGLANG_PREFERRED_SAMPLING_PARAMS`.
+
+2. **Isolate from outer Python** — unsets `PYTHONPATH` and `PYTHONHOME` to
    prevent any system or virtualenv Python packages from leaking into the
    environment.
 
-2. **Resolve the sglang store path** — follows the `sglang` binary
-   (`which sglang → readlink`) back to its Nix store path. This is the
+3. **Resolve the sglang store path** — follows the `sglang` binary
+   (`which sglang -> readlink`) back to its Nix store path. This is the
    root from which all transitive dependencies are discovered.
 
-3. **Discover Python 3.12** — runs `nix-store -qR` on the sglang store
+4. **Discover Python 3.12** — runs `nix-store -qR` on the sglang store
    path and finds the `python3-3.12` derivation. Adds its `bin/` to
    `PATH` so `python3.12` is available interactively.
 
-4. **Build PYTHONPATH** — walks the full Nix closure and collects every
+5. **Build PYTHONPATH** — walks the full Nix closure and collects every
    `lib/python3.12/site-packages` directory into `PYTHONPATH`. This gives
    interactive Python access to the entire SGLang dependency tree (torch,
    transformers, flashinfer, etc.).
 
-5. **Set up CUDA JIT environment** — exports:
-   - `CUDA_HOME` → the `cuda_nvcc` store path (deep_gemm needs `nvcc`)
-   - `CPATH` → all `cuda12.8-*/include` directories (`cuda_runtime.h`,
+6. **Set up CUDA JIT environment** — exports:
+   - `CUDA_HOME` -> the `cuda_nvcc` store path (deep_gemm needs `nvcc`)
+   - `CPATH` -> all `cuda12.8-*/include` directories (`cuda_runtime.h`,
      `nv/target`, etc.)
-   - `LIBRARY_PATH` → all `cuda12.8-*/lib` and `lib64` directories
+   - `LIBRARY_PATH` -> all `cuda12.8-*/lib` and `lib64` directories
      (`libcudart.so`, etc.)
-
-6. **Resolve bundled model** — if `SGLANG_MODEL` looks like a HuggingFace
-   model ID (contains `/`), checks for a matching model package in two
-   layouts: HF cache (`share/models/hub/models--<slug>/snapshots/`) then
-   flat (`share/models/<name>/`). If found, rewrites `SGLANG_MODEL` to
-   the local path and sets `HF_HUB_OFFLINE=1` to prevent network access.
 
 7. **Create FlashInfer JIT cache** — sets `FLASHINFER_JIT_DIR` to a
    writable directory under `$FLOX_ENV_CACHE` (the Nix store is read-only,
    so JIT-compiled kernels need a mutable location).
+
+### `sglang-resolve-model`
+
+Runs at service start, before the server. If `SGLANG_MODEL` is a
+HuggingFace model ID (contains `/`), checks for a matching model package
+in `$FLOX_ENV/share/models/hub/` (HF cache layout). If found, rewrites
+`SGLANG_MODEL` to the local snapshot path and sets `HF_HUB_OFFLINE=1`.
+Also applies the tokenizer compatibility shim if needed. Writes results
+to an env file loaded by `sglang-serve`.
+
+### `sglang-serve`
+
+Loads the env file from `sglang-resolve-model`, builds the full
+`python3.12 -m sglang.launch_server` argv from environment variables
+(`SGLANG_MODEL`, `SGLANG_HOST`, `SGLANG_PORT`, `SGLANG_TP_SIZE`, etc.),
+and `exec`s the server. Supports `--dry-run` for debugging the final
+command without launching.
 
 ## Troubleshooting
 
@@ -544,18 +596,33 @@ downloading.
 
 Reduce memory pressure with one or more of:
 
-- Lower KV cache fraction: add `--mem-fraction-static 0.70` to the service
-  command
-- Reduce context length: add `--context-length 4096`
-- Use tensor parallelism: add `--tp-size 2` (or more) to spread across GPUs
-- Use quantization: add `--quantization fp8` or `--quantization awq`
+```bash
+# Lower KV cache fraction
+SGLANG_EXTRA_ARGS="--mem-fraction-static 0.70" flox activate -s
+
+# Reduce context length
+SGLANG_EXTRA_ARGS="--context-length 4096" flox activate -s
+
+# Use tensor parallelism to spread across GPUs
+SGLANG_TP_SIZE=2 flox activate -s
+```
 
 ### `sglang serve` crashes on import
 
 This is expected. The `sglang serve` entry point imports multimodal
 dependencies (`diffusers`, `remote_pdb`) not included in this build. The
-service already uses `python3.12 -m sglang.launch_server` which avoids
-these imports.
+service uses `python3.12 -m sglang.launch_server` (via `sglang-serve`)
+which avoids these imports.
+
+### Debugging the launch command
+
+Use `sglang-serve --dry-run` to print the full `launch_server` argv
+without starting the server:
+
+```bash
+flox activate
+sglang-serve --dry-run
+```
 
 ### JIT compilation fails
 
@@ -586,7 +653,14 @@ Requires NVIDIA driver 550+ with CUDA 12.8 support.
 
 ### Port conflict
 
-Change the port:
+Use `SGLANG_PREFLIGHT=1` to have `sglang-serve` check and report port
+conflicts before launch:
+
+```bash
+SGLANG_PREFLIGHT=1 flox activate -s
+```
+
+Or change the port:
 
 ```bash
 SGLANG_PORT=30001 flox activate --start-services
@@ -626,7 +700,7 @@ sglang-runtime/
 
 - **`sglang serve` is not usable** — eagerly imports multimodal/diffusion
   dependencies not included in this build. The service uses
-  `python3.12 -m sglang.launch_server` instead.
+  `python3.12 -m sglang.launch_server` (via `sglang-serve`) instead.
 - **x86_64-linux only** — built with AVX2 CPU instructions. No macOS or
   aarch64 support.
 - **Single-node only** — tensor parallelism works across GPUs on the same
